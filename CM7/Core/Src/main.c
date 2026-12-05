@@ -131,7 +131,7 @@ static void Motor_SendTelemetry(void)
     tick = HAL_GetTick();
 
     /* Gui du lieu khoang moi 100 ms */
-    if ((uint32_t)(tick - last_send_tick) < 100U)
+    if ((uint32_t)(tick - last_send_tick) < 20U)
     {
         return;
     }
@@ -367,7 +367,7 @@ if (test_running == 1 && pi_fault == 0)
     }
     else
     {
-        command_pwm = (elapsed_ms < 2000U) ? 0.0f : 30.0f;
+        command_pwm = (elapsed_ms < 2000U) ? 0.0f : 40.0f;
 
         if (encoder_status == GA25_370_OK && rpm < -10.0f)
         {
