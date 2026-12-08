@@ -45,7 +45,15 @@
 #define HSEM_ID_0 (0U) /* HW semaphore 0*/
 #endif
 #endif /* DUAL_CORE_BOOT_SYNC_SEQUENCE */
-#define MOTOR_OPEN_LOOP_TEST  1
+#define MOTOR_OPEN_LOOP_TEST  0
+#define SPEED_WARN_ON_RPM       20.0f
+#define SPEED_WARN_OFF_RPM      10.0f
+#define SPEED_WARN_GRACE_MS     1000U
+#define SPEED_WARN_CONFIRM_MS   500U
+/* 1: thu canh bao bang sai lech gia; 0: giam sat binh thuong */
+#define SPEED_WARN_TEST         0
+
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -81,11 +89,11 @@ volatile uint32_t encoder_count = 0;
 static uint32_t test_start_tick = 0;
 
 /* Toc do dat: RPM */
-volatile float speed_setpoint = 100.0f;
+volatile float speed_setpoint = 60.0f;
 
 /* He so khoi dau de thu, chua phai thong so da tinh chinh */
-volatile float pi_kp = 0.20f;
-volatile float pi_ki = 0.50f;
+volatile float pi_kp = 0.0866f;
+volatile float pi_ki = 1.733f;
 
 /* Cac bien quan sat */
 volatile float speed_error = 0.0f;
@@ -103,8 +111,19 @@ volatile uint8_t pi_fault = 0U;
 
 static uint32_t pi_last_tick = 0U;
 
+/* Theo doi khoang thoi gian giua cac lan dieu khien */
+volatile uint32_t control_dt_ms = 0U;
+volatile uint32_t control_dt_max_ms = 0U;
+
+
 volatile HAL_StatusTypeDef uart_status = HAL_OK;
 volatile uint32_t uart_tx_count = 0U;
+
+/* Canh bao sai lech toc do */
+volatile uint8_t speed_warn = 0U;
+volatile uint8_t speed_warn_seen = 0U;
+volatile uint8_t speed_warn_ready = 0U;
+volatile uint32_t speed_warn_hold_ms = 0U;
 
 /* USER CODE END PV */
 
@@ -123,53 +142,198 @@ static void MX_USART3_UART_Init(void);
 /* USER CODE BEGIN 0 */
 static void Motor_SendTelemetry(void)
 {
+    static char buffer[96];
+    static uint16_t length = 0U;
+    static uint16_t index = 0U;
+    static uint8_t busy = 0U;
     static uint32_t last_send_tick = 0U;
-    uint32_t tick;
-    char buffer[96];
-    int length;
+    static uint32_t start_tick = 0U;
 
-    tick = HAL_GetTick();
+    uint32_t now = HAL_GetTick();
+    int n;
 
-    /* Gui du lieu khoang moi 100 ms */
-    if ((uint32_t)(tick - last_send_tick) < 20U)
+    /* Dang gui: moi lan goi chi gui toi da mot ky tu */
+    if (busy != 0U)
+    {
+        if (index < length)
+        {
+            if (__HAL_UART_GET_FLAG(&huart3, UART_FLAG_TXE) != RESET)
+            {
+                huart3.Instance->TDR = (uint8_t)buffer[index++];
+            }
+        }
+        else if (__HAL_UART_GET_FLAG(&huart3, UART_FLAG_TC) != RESET)
+        {
+            busy = 0U;
+            uart_status = HAL_OK;
+            uart_tx_count++;
+        }
+
+        /* Khong cho mot ban tin bi ket mai */
+        if ((busy != 0U) &&
+            ((uint32_t)(now - start_tick) >= 20U))
+        {
+            busy = 0U;
+            uart_status = HAL_TIMEOUT;
+        }
+
+        return;
+    }
+
+    /* Tao mot dong du lieu moi moi 20 ms */
+    if ((uint32_t)(now - last_send_tick) < 20U)
     {
         return;
     }
 
-    last_send_tick = tick;
+    last_send_tick = now;
 
-    /*
-     * Thu tu:
-     * thoi gian ms, toc do dat x10, RPM x10,
-     * PWM x10, trang thai chay, ma loi
-     */
-    length = snprintf(
-        buffer,
-        sizeof(buffer),
-        "%lu,%ld,%ld,%ld,%u,%u\r\n",
-        (unsigned long)tick,
-        (long)(speed_setpoint * 10.0f),
-        (long)(rpm * 10.0f),
-        (long)(duty_percent * 10.0f),
-        (unsigned int)test_running,
-        (unsigned int)pi_fault
-    );
-
-    if ((length > 0) && (length < (int)sizeof(buffer)))
+    /* Kiem tra truoc khi doi so thuc thanh so nguyen */
+    if (!(speed_setpoint >= 0.0f && speed_setpoint <= 100.0f) ||
+        !(rpm >= -1000000.0f && rpm <= 1000000.0f) ||
+        !(duty_percent >= 0.0f && duty_percent <= 40.0f))
     {
-        uart_status = HAL_UART_Transmit(
-            &huart3,
-            (uint8_t *)buffer,
-            (uint16_t)length,
-            10U
-        );
+        uart_status = HAL_ERROR;
+        return;
+    }
 
-        if (uart_status == HAL_OK)
-        {
-            uart_tx_count++;
-        }
+    /* CSV: ms, setpoint x10, RPM x10, PWM x10, running, fault */
+  /* CSV: 11 truong du lieu */
+n = snprintf(
+    buffer,
+    sizeof(buffer),
+    "%lu,%ld,%ld,%ld,%u,%u,%u,%u,%u,%lu,%u\r\n",
+    (unsigned long)now,
+    (long)(speed_setpoint * 10.0f),
+    (long)(rpm * 10.0f),
+    (long)(duty_percent * 10.0f),
+    (unsigned int)test_running,
+    (unsigned int)pi_fault,
+    (unsigned int)speed_warn,
+    (unsigned int)speed_warn_seen,
+    (unsigned int)speed_warn_ready,
+    (unsigned long)speed_warn_hold_ms,
+    (unsigned int)SPEED_WARN_TEST
+);
+
+    if ((n > 0) && (n < (int)sizeof(buffer)))
+    {
+        length = (uint16_t)n;
+        index = 0U;
+        start_tick = now;
+        busy = 1U;
+        uart_status = HAL_BUSY;
+    }
+    else
+    {
+        uart_status = HAL_ERROR;
     }
 }
+static void SpeedWarning_Update(uint32_t now)
+{
+    static uint8_t was_running = 0U;
+    static uint8_t pending = 0U;
+    static uint32_t change_tick = 0U;
+    static uint32_t pending_tick = 0U;
+    static float last_setpoint = 0.0f;
+    float abs_error;
+
+    /* Motor da dung hoac dang co loi */
+    if ((test_running == 0U) || (pi_fault != 0U))
+    {
+        was_running = 0U;
+        pending = 0U;
+        speed_warn = 0U;
+        speed_warn_ready = 0U;
+        speed_warn_hold_ms = 0U;
+        return;
+    }
+
+    /* Bat dau luot moi hoac vua doi toc do dat */
+    if ((was_running == 0U) ||
+        (speed_setpoint != last_setpoint))
+    {
+        if (was_running == 0U)
+        {
+            speed_warn_seen = 0U;
+        }
+
+        was_running = 1U;
+        last_setpoint = speed_setpoint;
+        change_tick = now;
+
+        pending = 0U;
+        speed_warn = 0U;
+        speed_warn_ready = 0U;
+        speed_warn_hold_ms = 0U;
+    }
+
+    /* Cho het thoi gian qua do va can mau encoder hop le */
+    if ((encoder_status != GA25_370_OK) ||
+        ((uint32_t)(now - change_tick) < SPEED_WARN_GRACE_MS))
+    {
+        pending = 0U;
+        speed_warn_ready = 0U;
+        speed_warn_hold_ms = 0U;
+        return;
+    }
+
+    speed_warn_ready = 1U;
+
+/* Sai lech tuyet doi, don vi RPM */
+abs_error = speed_setpoint - rpm;
+
+#if SPEED_WARN_TEST
+/* Chi tao sai lech gia cho phan canh bao, tu giay 7 den 8.5 */
+if (((uint32_t)(now - test_start_tick) >= 7000U) &&
+    ((uint32_t)(now - test_start_tick) < 8500U))
+{
+    abs_error = 30.0f;
+}
+#endif
+
+if (abs_error < 0.0f)
+{
+    abs_error = -abs_error;
+}
+
+    if (speed_warn != 0U)
+    {
+        /* Dang canh bao: cho toc do phuc hoi */
+        pending = 0U;
+        speed_warn_hold_ms = 0U;
+
+        if (abs_error <= SPEED_WARN_OFF_RPM)
+        {
+            speed_warn = 0U;
+        }
+    }
+    else if (abs_error > SPEED_WARN_ON_RPM)
+    {
+        /* Bat dau dem khi vua vuot nguong */
+        if (pending == 0U)
+        {
+            pending = 1U;
+            pending_tick = now;
+        }
+
+        speed_warn_hold_ms = (uint32_t)(now - pending_tick);
+
+        if (speed_warn_hold_ms >= SPEED_WARN_CONFIRM_MS)
+        {
+            speed_warn = 1U;
+            speed_warn_seen = 1U;
+        }
+    }
+    else
+    {
+        /* Sai lech khong con vuot nguong: dem lai tu dau */
+        pending = 0U;
+        speed_warn_hold_ms = 0U;
+    }
+}
+
+
 /* USER CODE END 0 */
 
 /**
@@ -274,7 +438,7 @@ if (encoder_status != GA25_370_OK)
     (void)DRV8871_Coast(&hDRV8871);
     Error_Handler();
 }
-
+pi_last_tick = HAL_GetTick();
 test_ready = 1;
   /* USER CODE END 2 */
 
@@ -291,9 +455,35 @@ float integral_candidate;
 float output_candidate;
 float output;
 
-/* Doc encoder, ke ca khi motor dang dung */
-encoder_status = GA25_370_ReadEncoder(&hGA25);
 now = HAL_GetTick();
+
+/* Chua du 10 ms thi chua doc encoder va chua tinh PI */
+if ((uint32_t)(now - pi_last_tick) < 10U)
+{
+	 Motor_SendTelemetry();
+    continue;
+}
+
+/* Ghi lai chu ky thuc te de kiem tra trong Watch */
+control_dt_ms = (uint32_t)(now - pi_last_tick);
+
+if (control_dt_ms > control_dt_max_ms)
+{
+    control_dt_max_ms = control_dt_ms;
+}
+
+/* Dang chay ma tre tu 20 ms: bao loi thoi gian.
+ * Phan xu ly pi_fault cuoi vong lap se dung motor.
+ */
+if ((test_running == 1U) && (control_dt_ms >= 20U))
+{
+    pi_fault = 5U;
+}
+
+pi_last_tick = now;
+
+/* Chi doc encoder khi den luot dieu khien */
+encoder_status = GA25_370_ReadEncoder(&hGA25);
 
 if (encoder_status == GA25_370_OK)
 {
@@ -425,49 +615,65 @@ if ((test_running == 1U) && (pi_fault == 0U))
         }
         else
         {
-            dt = (float)((uint32_t)(now - pi_last_tick))
-                 * 0.001f;
+            /* Buoc tich phan danh dinh: 10 ms */
+dt = 0.01f;
 
             if (dt > 0.0f)
             {
                 pi_last_tick = now;
 
-                speed_error = speed_setpoint - rpm;
+/* Lich toc do dat, tinh tu luc bat dau luot thu */
+if ((uint32_t)(now - test_start_tick) < 3000U)
+{
+    speed_setpoint = 60.0f;
+}
+else if ((uint32_t)(now - test_start_tick) < 6000U)
+{
+    speed_setpoint = 90.0f;
+}
+else
+{
+    speed_setpoint = 60.0f;
+}
 
-                integral_candidate =
-                    pi_integral + pi_ki * speed_error * dt;
+/* Sai so toc do */
+speed_error = speed_setpoint - rpm;
 
-                output_candidate =
-                    pi_kp * speed_error + integral_candidate;
+/* Forward Euler:
+ * Tinh dau ra hien tai bang gia tri tich phan cu.
+ */
+output_candidate = pi_kp * speed_error + pi_integral;
 
-                /*
-                 * Anti-windup:
-                 * Cho tich phan cap nhat khi dau ra trong gioi han,
-                 * hoac khi sai so giup dua dau ra ve khoi bao hoa.
-                 */
-                if (((output_candidate >= 0.0f) &&
-                     (output_candidate <= 50.0f)) ||
-                    ((output_candidate > 50.0f) &&
-                     (speed_error < 0.0f)) ||
-                    ((output_candidate < 0.0f) &&
-                     (speed_error > 0.0f)))
-                {
-                    pi_integral = integral_candidate;
-                }
+/* Gioi han PWM trong khoang 0 den 40% */
+output = output_candidate;
 
-                output = pi_kp * speed_error + pi_integral;
+if (output > 40.0f)
+{
+    output = 40.0f;
+}
+else if (output < 0.0f)
+{
+    output = 0.0f;
+}
 
-                /* Gioi han PWM cho lan thu dau */
-                if (output > 50.0f)
-                {
-                    output = 50.0f;
-                }
-                else if (output < 0.0f)
-                {
-                    output = 0.0f;
-                }
+/* Gia tri tich phan du kien cho chu ky tiep theo */
+integral_candidate =
+    pi_integral + pi_ki * speed_error * dt;
 
-                duty_percent = output;
+/* Clamping:
+ * Dung tich phan neu dau ra da vuot gioi han
+ * va sai so tiep tuc day dau ra vuot xa hon.
+ */
+if (!(((output_candidate > 40.0f) &&
+       (speed_error > 0.0f)) ||
+      ((output_candidate < 0.0f) &&
+       (speed_error < 0.0f))))
+{
+    pi_integral = integral_candidate;
+}
+
+/* PWM chu ky nay van dung dau ra da tinh o tren */
+duty_percent = output;
 
                 drv_status = DRV8871_SetDuty(
                     &hDRV8871, output
@@ -494,8 +700,8 @@ if (pi_fault != 0U)
     test_ready = 0U;
     test_done = 0U;
 }
+SpeedWarning_Update(now);
 Motor_SendTelemetry();
-HAL_Delay(20);
   }
   /* USER CODE END 3 */
 }
