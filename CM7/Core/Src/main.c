@@ -21,6 +21,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "ADXL345.h"
+#include "SEN0291.h"
 #include "DRV8871.h"
 #include "GA25_370.h"
 #include <stdio.h>
@@ -63,12 +65,37 @@
 
 /* Private variables ---------------------------------------------------------*/
 
+I2C_HandleTypeDef hi2c1;
+
 TIM_HandleTypeDef htim3;
 TIM_HandleTypeDef htim4;
 
 UART_HandleTypeDef huart3;
 
 /* USER CODE BEGIN PV */
+#define VIB_BASELINE_ONLY  1   /* 1: do rung nen; 0: chay PI nhu cu */
+
+static volatile uint8_t  vib_request = 0U;
+static volatile uint32_t vib_count   = 0U;
+static ADXL345_Handle hADXL = {0};
+
+volatile ADXL345_Status adxl_status = ADXL345_ERROR_NOT_INITIALIZED;
+volatile ADXL345_Status adxl_read_status = ADXL345_ERROR_NOT_INITIALIZED;
+/* Chup mot mau dong khi motor dang chay */
+static uint8_t sen_current_rx[2];
+
+volatile uint8_t sen_continuous_ok = 0U;
+volatile uint8_t sen_run_state = 0U;
+/* 0: chua doc; 1: dang doc; 2: co mau moi; 3: loi */
+
+volatile int32_t  sen_run_current_mA = 0;
+volatile float    sen_run_rpm = 0.0f;
+volatile uint32_t sen_run_time_ms = 0U;
+
+static SEN0291_Handle hSEN = {0};
+volatile uint8_t sen_addr = 0U;  /* 0: chua tim thay */
+volatile SEN0291_Status sen_status = SEN0291_ERROR_NOT_INITIALIZED;
+volatile SEN0291_Status sen_read_status = SEN0291_ERROR_NOT_INITIALIZED;
 DRV8871_Handle hDRV8871 = {0};
 GA25_370_Handle hGA25 = {0};
 
@@ -134,15 +161,20 @@ static void MX_GPIO_Init(void);
 static void MX_TIM3_Init(void);
 static void MX_TIM4_Init(void);
 static void MX_USART3_UART_Init(void);
+static void MX_I2C1_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+/* USER CODE BEGIN 0 */
+#include "sen_log_csv.h"
+
+
 static void Motor_SendTelemetry(void)
 {
-    static char buffer[96];
+   static char buffer[160];
     static uint16_t length = 0U;
     static uint16_t index = 0U;
     static uint8_t busy = 0U;
@@ -216,6 +248,8 @@ n = snprintf(
     (unsigned int)SPEED_WARN_TEST
 );
 
+		n = SenLog_Append(buffer, sizeof(buffer), n);
+		
     if ((n > 0) && (n < (int)sizeof(buffer)))
     {
         length = (uint16_t)n;
@@ -406,7 +440,59 @@ Error_Handler();
   MX_TIM3_Init();
   MX_TIM4_Init();
   MX_USART3_UART_Init();
+  MX_I2C1_Init();
   /* USER CODE BEGIN 2 */
+{
+    ADXL345_I2C bus = {0};
+
+    bus.hi2c = &hi2c1;
+    bus.Address = ADXL345_ADDRESS_LOW;  /* 0x53 khi SDO noi GND */
+
+    adxl_status = ADXL345_Init(&hADXL, bus,
+                               ADXL345_RANGE_2G,
+                               ADXL345_RATE_100HZ);
+
+    if (adxl_status == ADXL345_OK)
+    {
+        HAL_Delay(30U);  /* Chi cho mau dau tien luc khoi dong */
+        adxl_read_status = ADXL345_ReadData(&hADXL);
+    }
+}
+{
+    static const uint8_t addr_list[] = {0x40U, 0x41U, 0x44U, 0x45U};
+    SEN0291_I2C bus;
+    uint8_t i;
+
+    for (i = 0U; i < 4U; i++)
+    {
+        if (HAL_I2C_IsDeviceReady(&hi2c1,
+                                  (uint16_t)(addr_list[i] << 1),
+                                  2U, 10U) == HAL_OK)
+        {
+            sen_addr = addr_list[i];
+            bus.hi2c = &hi2c1;
+            bus.Address = addr_list[i];  /* Thu vien tu dich trai */
+            sen_status = SEN0291_Init(&hSEN, bus);
+            break;
+        }
+    }
+}
+if (hSEN.Initialized == 1U)
+{
+    sen_read_status = SEN0291_ReadData(&hSEN);
+}
+if (sen_read_status == SEN0291_OK)
+{
+    /* Giu nguyen thang do, chuyen sang do shunt + bus lien tuc */
+    uint8_t cfg[2] = {0x39U, 0x9FU};
+
+    if (HAL_I2C_Mem_Write(&hi2c1, (uint16_t)(sen_addr << 1),
+                          0x00U, I2C_MEMADD_SIZE_8BIT,
+                          cfg, 2U, 20U) == HAL_OK)
+    {
+        sen_continuous_ok = 1U;
+    }
+}
 DRV8871_PWM motor_pwm = {
     &htim3,
     TIM_CHANNEL_1,   /* PC6 -> IN1 */
@@ -438,6 +524,75 @@ if (encoder_status != GA25_370_OK)
     (void)DRV8871_Coast(&hDRV8871);
     Error_Handler();
 }
+#if VIB_BASELINE_ONLY
+{
+    char line[64];
+
+    for (;;)
+    {
+        /* Cho ban dat vib_request = 1 trong Keil Watch. */
+        if (vib_request != 1U) {
+            HAL_Delay(1U);
+            continue;
+        }
+
+        vib_request = 0U;
+        vib_count = 0U;
+
+        HAL_UART_Transmit(&huart3, (uint8_t *)"VBEGIN\r\n", 8U, 50U);
+
+        if (adxl_status != ADXL345_OK) {
+            HAL_UART_Transmit(&huart3, (uint8_t *)"VERR,INIT\r\n", 11U, 50U);
+            continue;
+        }
+
+        uint32_t start = HAL_GetTick();
+        uint8_t failed = 0U;
+
+        while ((uint32_t)(HAL_GetTick() - start) < 5000U)
+        {
+            adxl_read_status = ADXL345_ReadData(&hADXL);
+
+            if (adxl_read_status == ADXL345_NO_NEW_DATA) {
+                HAL_Delay(1U);
+                continue;  /* Chua co mau moi: khong gui lai mau cu */
+            }
+
+            if (adxl_read_status != ADXL345_OK) {
+                HAL_UART_Transmit(&huart3, (uint8_t *)"VERR,I2C\r\n", 10U, 50U);
+                failed = 1U;
+                break;
+            }
+
+            /* Thoi diem STM32 doc xong mau, tinh tu dau luot do. */
+            uint32_t t_ms = (uint32_t)(HAL_GetTick() - start);
+
+            int n = snprintf(line, sizeof(line), "V,%lu,%d,%d,%d\r\n",
+                             (unsigned long)t_ms,
+                             (int)hADXL.Data.RawX,
+                             (int)hADXL.Data.RawY,
+                             (int)hADXL.Data.RawZ);
+
+            if (n <= 0 || n >= (int)sizeof(line) ||
+                HAL_UART_Transmit(&huart3, (uint8_t *)line,
+                                  (uint16_t)n, 50U) != HAL_OK) {
+                HAL_UART_Transmit(&huart3, (uint8_t *)"VERR,UART\r\n", 11U, 50U);
+                failed = 1U;
+                break;
+            }
+
+            ++vib_count;
+        }
+
+        if (failed == 0U) {
+            int n = snprintf(line, sizeof(line), "VEND,%lu\r\n",
+                             (unsigned long)vib_count);
+            HAL_UART_Transmit(&huart3, (uint8_t *)line, (uint16_t)n, 50U);
+        }
+    }
+}
+#endif
+
 pi_last_tick = HAL_GetTick();
 test_ready = 1;
   /* USER CODE END 2 */
@@ -534,8 +689,8 @@ if (test_running == 1 && pi_fault == 0)
     elapsed_ms = (uint32_t)(now - test_start_tick);
 
     /*
-     * 0–2 giay: motor dung, ghi du lieu nen.
-     * 2–12 giay: PWM co dinh 30%.
+     * 0ï¿½2 giay: motor dung, ghi du lieu nen.
+     * 2ï¿½12 giay: PWM co dinh 30%.
      * Sau 12 giay: dung motor.
      */
     if (elapsed_ms >= 12000U)
@@ -701,7 +856,9 @@ if (pi_fault != 0U)
     test_done = 0U;
 }
 SpeedWarning_Update(now);
+SenLog_Update(now);       /* Lay mau dong moi 100 ms */
 Motor_SendTelemetry();
+
   }
   /* USER CODE END 3 */
 }
@@ -754,6 +911,54 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
+}
+
+/**
+  * @brief I2C1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_I2C1_Init(void)
+{
+
+  /* USER CODE BEGIN I2C1_Init 0 */
+
+  /* USER CODE END I2C1_Init 0 */
+
+  /* USER CODE BEGIN I2C1_Init 1 */
+
+  /* USER CODE END I2C1_Init 1 */
+  hi2c1.Instance = I2C1;
+  hi2c1.Init.Timing = 0x00707CBB;
+  hi2c1.Init.OwnAddress1 = 0;
+  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c1.Init.OwnAddress2 = 0;
+  hi2c1.Init.OwnAddress2Masks = I2C_OA2_NOMASK;
+  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Analogue filter
+  */
+  if (HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure Digital filter
+  */
+  if (HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN I2C1_Init 2 */
+
+  /* USER CODE END I2C1_Init 2 */
+
 }
 
 /**
@@ -931,6 +1136,7 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOD_CLK_ENABLE();
   __HAL_RCC_GPIOC_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -938,7 +1144,28 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef *hi2c)
+{
+    if ((hi2c == &hi2c1) && (sen_run_state == 1U))
+    {
+        uint16_t raw = ((uint16_t)sen_current_rx[0] << 8)
+                     |  (uint16_t)sen_current_rx[1];
 
+        sen_run_current_mA = (raw & 0x8000U)
+                           ? ((int32_t)raw - 65536L)
+                           : (int32_t)raw;
+
+        sen_run_state = 2U;
+    }
+}
+
+void HAL_I2C_ErrorCallback(I2C_HandleTypeDef *hi2c)
+{
+    if ((hi2c == &hi2c1) && (sen_run_state == 1U))
+    {
+        sen_run_state = 3U;
+    }
+}
 /* USER CODE END 4 */
 
  /* MPU Configuration */
