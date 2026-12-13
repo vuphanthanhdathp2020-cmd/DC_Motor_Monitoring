@@ -57,4 +57,9 @@ DS18B20_Status DS18B20_StartConversion(DS18B20_Handle *h);
 
 DS18B20_Status DS18B20_ReadTemperature(DS18B20_Handle *h);
 
+DS18B20_Status DS18B20_Step(
+    DS18B20_Handle *h,
+    uint8_t *step
+);
+
 #endif

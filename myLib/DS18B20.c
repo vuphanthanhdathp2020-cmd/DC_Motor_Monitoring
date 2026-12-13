@@ -480,3 +480,126 @@ DS18B20_Status DS18B20_ReadTemperature(DS18B20_Handle *h)
 
     return DS18B20_OK;
 }
+
+DS18B20_Status DS18B20_Step(
+    DS18B20_Handle *h,
+    uint8_t *step
+)
+{
+    static DS18B20_Data s;
+    uint8_t *b = s.Scratchpad;
+    uint32_t dt;
+    int32_t raw;
+
+    DS18B20_Status rc = DS18B20_Check(h);
+
+    if (rc != DS18B20_OK)
+        return rc;
+
+    if (!step || *step > 15U)
+        return DS18B20_ERROR_ARGUMENT;
+
+    switch (*step)
+    {
+        /* Reset bus 1-Wire */
+        case 0:
+        case 4:
+
+            rc = DS18B20_Reset(h);
+
+            if (rc != DS18B20_OK)
+                return rc;
+
+            break;
+
+        /* Chon cam bien */
+        case 1:
+        case 5:
+
+            DS18B20_WriteByte(
+                h,
+                DS18B20_SKIP_ROM
+            );
+
+            break;
+
+        /* Bat dau chuyen doi nhiet do */
+        case 2:
+
+            DS18B20_WriteByte(
+                h,
+                DS18B20_CONVERT_T
+            );
+
+            h->ConversionStart = HAL_GetTick();
+            h->Converting = 1U;
+
+            break;
+
+        /* Cho cam bien chuyen doi */
+        case 3:
+
+            dt = HAL_GetTick() - h->ConversionStart;
+
+            if (dt < 760U)
+                return DS18B20_BUSY;
+
+            if (!DS18B20_ReadBit(h))
+            {
+                return dt < 800U
+                    ? DS18B20_BUSY
+                    : DS18B20_ERROR_TIMEOUT;
+            }
+
+            h->Converting = 0U;
+
+            break;
+
+        /* Gui lenh doc du lieu */
+        case 6:
+
+            DS18B20_WriteByte(
+                h,
+                DS18B20_READ_SCRATCH
+            );
+
+            break;
+
+        /* Doc tung byte */
+        default:
+
+            b[*step - 7U] = DS18B20_ReadByte(h);
+
+            if (*step == 15U)
+            {
+                /* Kiem tra CRC */
+                if (DS18B20_CRC8(b, 8U) != b[8])
+                    return DS18B20_ERROR_CRC;
+
+                raw = b[0] + 256L * b[1];
+
+                if (raw >= 32768L)
+                    raw -= 65536L;
+
+                if (b[4] != DS18B20_CONFIG_12BIT ||
+                    raw < -880 ||
+                    raw > 2000)
+                {
+                    return DS18B20_ERROR_DATA;
+                }
+
+                s.RawTemperature = (int16_t)raw;
+                s.Temperature_C = raw / 16.0f;
+
+                h->Data = s;
+
+                return DS18B20_OK;
+            }
+
+            break;
+    }
+
+    ++(*step);
+
+    return DS18B20_BUSY;
+}
