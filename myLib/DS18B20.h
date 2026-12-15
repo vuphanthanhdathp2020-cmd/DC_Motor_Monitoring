@@ -32,7 +32,11 @@ typedef enum {
 
 typedef struct {
     DS18B20_GPIO DS18B20_Signal;
+
     DS18B20_Data Data;
+
+    /* Bo dem rieng cho tung cam bien */
+    DS18B20_Data Pending;
 
     TIM_HandleTypeDef *htim;
     uint8_t ROM[8];
@@ -40,6 +44,7 @@ typedef struct {
     uint32_t ConversionStart;
     uint8_t Initialized;
     uint8_t Converting;
+
 } DS18B20_Handle;
 
 /*

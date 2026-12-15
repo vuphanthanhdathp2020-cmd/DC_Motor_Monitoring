@@ -486,9 +486,7 @@ DS18B20_Status DS18B20_Step(
     uint8_t *step
 )
 {
-    static DS18B20_Data s;
-    uint8_t *b = s.Scratchpad;
-    uint32_t dt;
+        uint32_t dt;
     int32_t raw;
 
     DS18B20_Status rc = DS18B20_Check(h);
@@ -498,6 +496,10 @@ DS18B20_Status DS18B20_Step(
 
     if (!step || *step > 15U)
         return DS18B20_ERROR_ARGUMENT;
+
+    /* Bo dem rieng cua tung cam bien */
+
+    uint8_t *b = h->Pending.Scratchpad;
 
     switch (*step)
     {
@@ -588,10 +590,11 @@ DS18B20_Status DS18B20_Step(
                     return DS18B20_ERROR_DATA;
                 }
 
-                s.RawTemperature = (int16_t)raw;
-                s.Temperature_C = raw / 16.0f;
+               h->Pending.RawTemperature = (int16_t)raw;
 
-                h->Data = s;
+               h->Pending.Temperature_C = raw / 16.0f;
+
+               h->Data = h->Pending;
 
                 return DS18B20_OK;
             }
