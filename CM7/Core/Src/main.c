@@ -21,6 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "tmv3_kiem_tra.h"
 #include "ADXL345.h"
 #include "SEN0291.h"
 #include "DRV8871.h"
@@ -56,6 +57,9 @@
 #define HSEM_ID_0 (0U) /* HW semaphore 0*/
 #endif
 #endif /* DUAL_CORE_BOOT_SYNC_SEQUENCE */
+/* AUTO 30 s: 5 doan x 6 s. Chi dung cho CM7. */
+#define AUTO_RUN_MS           30000U
+#define AUTO_TEMP_COUNT       (AUTO_RUN_MS / 1000U)
 #define MOTOR_OPEN_LOOP_TEST  0
 #define SPEED_WARN_ON_RPM       20.0f
 #define SPEED_WARN_OFF_RPM      10.0f
@@ -156,7 +160,7 @@ typedef struct
 
 } TempRow;
 
-static TempRow ds_log[12];
+static TempRow ds_log[AUTO_TEMP_COUNT];
 
 volatile uint8_t ds_log_count = 0U;
 
@@ -232,7 +236,7 @@ volatile float current_lcd_mA = 0.0f;
 static uint32_t test_start_tick = 0;
 
 /* Toc do dat: RPM */
-volatile float speed_setpoint = 60.0f;
+volatile float speed_setpoint = 30.0f;
 
 /* He so khoi dau de thu, chua phai thong so da tinh chinh */
 volatile float pi_kp = 0.0866f;
@@ -254,6 +258,29 @@ volatile uint8_t pi_fault = 0U;
 volatile uint8_t reset_dbg = 0U;
 volatile uint8_t reset_pd5 = 1U;
 volatile uint32_t reset_count = 0U;
+/* R4 - RESET chung cua bang dieu khien (PD5, nhan = 0).
+ * Xanh duong = da yeu cau coast va dang cho. Chi manual_ready moi
+ * bao san sang START. Xanh la = MANUAL dang chay.
+ * reset_src: 1 CanhBao, 2 PD5, 3 Watch (chi cho E13 gia lap).
+ * reset_raw_count dem canh xuong thuc, ke ca doi phim.
+ * reset_count dem so lan nhan da xu ly, moi lan giu chi dem mot.
+ * reset_lock luu ma su co phan cung chan START, khong xoa bang nut. */
+volatile uint8_t reset_ver = 0U;
+volatile uint32_t reset_raw_count = 0U;
+volatile uint8_t reset_demo = 0U;
+volatile uint8_t reset_src = 0U;
+volatile uint8_t reset_last_fault = 0U;
+volatile uint8_t reset_wait = 0U;
+volatile uint8_t reset_lock = 0U;
+static uint8_t reset_held;
+static uint32_t reset_last_down;
+static uint8_t reset_auto_ready;
+static uint8_t auto_drain;
+static uint32_t auto_drain_ms;
+static uint8_t auto_end_queued;
+static uint8_t reset_end_pending;
+static uint8_t reset_end_code;
+static uint8_t reset_end_warn;
 static uint32_t pi_last_tick = 0U;
 
 /* Theo doi khoang thoi gian giua cac lan dieu khien */
@@ -293,7 +320,7 @@ static uint8_t man_inputs_clear;
 static uint32_t man_clear_since;
 
 /* pi_fault: 5 tre PI, 6 ghi AUTO, 7 ADC, 8 nhiet do, 9 mat xung,
- * 10 huy AUTO bang STOP, 11 dong I2C, 12 LCD. */
+ * 10 huy AUTO bang STOP, 11 dong I2C, 12 LCD, 13 thu qua dong 2.2C. */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -408,20 +435,98 @@ static uint8_t Man_StopDown(void)
            ? 1U : 0U;
 }
 
+/* MOT duong RESET cho moi trang thai. Khong doi toc do dat ve 0,
+ * khong doi du mau, khong can biet ma loi moi duoc nhan RESET.
+ * Chi ghi tu vong lap chinh, khong goi trong ngat. */
+static void Man_ResetAll(uint8_t src)
+{
+    uint8_t old_fault = pi_fault;
+    uint8_t was_auto = (uint8_t)(app_mode == APP_AUTO);
+    uint8_t was_running = test_running;
+    uint32_t now = HAL_GetTick();
+
+    if (reset_held) return;
+    reset_held = 1U;
+    reset_last_down = now;
+    reset_src = src;
+    ++reset_count;
+    reset_last_fault = old_fault;
+
+    /* Dung truoc khi xu ly hien thi. Man_Coast xoa PWM, PI va lenh START. */
+    test_running = 0U;
+    Man_Coast(0U);
+    man_last_stop = now;
+    man_last_motion = now;
+    reset_wait = 1U;
+    bvqd_lenh = 0U;
+    reset_demo = 0U;
+
+    if (was_auto) {
+        /* Khong bao thanh cong neu ngat giua luot. Giu khuon dang END
+         * cua vib_pi.h, gui sau ban tin dang truyen. */
+        if (!auto_end_queued) {
+            reset_end_pending = 1U;
+            reset_end_code = old_fault ? old_fault :
+                ((was_running || !test_done) ? 10U : 0U);
+            reset_end_warn = speed_warn_seen;
+        }
+        auto_drain = 1U;
+        auto_drain_ms = now;
+        app_mode = APP_MANUAL;
+    }
+    if (app_mode == APP_IDLE && test_ready) reset_auto_ready = 1U;
+    test_done = 0U;
+    test_ready = 0U;
+    test_request = 0U;
+    speed_warn = 0U;
+    speed_warn_seen = 0U;
+    speed_warn_ready = 0U;
+    speed_warn_hold_ms = 0U;
+    CanhBao_Bip(0U);
+
+    /* Bao toan lien dong khoi dong lai, ke ca khi bam RESET nhieu lan.
+     * Neu lenh dung that bai thi khong bao da dung. */
+    if (drv_status != DRV8871_OK) {
+        reset_lock = 3U;
+        pi_fault = 3U;
+        reset_dbg = 8U;
+        return;
+    }
+    if (!reset_lock && (old_fault == 3U || old_fault == 11U ||
+                        old_fault == 12U || old_fault > BVQD_E13))
+        reset_lock = old_fault;
+    if (!reset_lock && man_sensor_error) reset_lock = 11U;
+    if (!reset_lock && lcd_status != HAL_OK) reset_lock = 12U;
+    pi_fault = 0U;
+    reset_dbg = 6U;
+}
+
+/* Xu ly muc PD5 tai moi vong quet va ngay truoc khi xuat PWM.
+ * Chap nhan ngay lan dau, chi cho nhan tiep sau khi nha on dinh 50 ms.
+ * Khong can giu phim den dung ky PI. */
 static void Man_StopCheck(void)
 {
-    uint8_t reset_low =
-    (HAL_GPIO_ReadPin(BTN_RESET_GPIO_Port,
-                      BTN_RESET_Pin) == GPIO_PIN_RESET);
+    uint8_t low = (uint8_t)(HAL_GPIO_ReadPin(BTN_RESET_GPIO_Port,
+                                              BTN_RESET_Pin) == GPIO_PIN_RESET);
+    if (low && reset_pd5) ++reset_raw_count;
+    reset_pd5 = low ? 0U : 1U;
 
-reset_pd5 = reset_low ? 0U : 1U;
+    if (low || (panel_buttons & CB_NUT_RESET)) {
+        if (!reset_held) Man_ResetAll(low ? 2U : 1U);
+        reset_last_down = HAL_GetTick();
+    } else if (reset_held &&
+               (uint32_t)(HAL_GetTick() - reset_last_down) >= 50U) {
+        reset_held = 0U;
+    }
+    if (reset_demo) {
+        uint8_t cmd = reset_demo;
+        reset_demo = 0U;
+        if (cmd == 1U && app_mode == APP_MANUAL && pi_fault == BVQD_E13 &&
+            !manual_running && !test_running)
+            Man_ResetAll(3U);
+    }
+    if (!Man_StopDown() && !reset_held) return;
 
-if (!Man_StopDown() &&
-    (app_mode == APP_AUTO ||
-    (!reset_low && !(panel_buttons & CB_NUT_RESET))))
-{
-    return;
-}
     man_last_stop = HAL_GetTick();
     man_start_armed = 0U;
     man_inputs_clear = 0U;
@@ -429,7 +534,6 @@ if (!Man_StopDown() &&
     test_request = 0U;
     if (manual_running) Man_Coast(0U);
     if (test_running) {
-        /* Huy bai do, KHONG phat END thanh cong cho luot dang do. */
         test_running = 0U;
         test_done = 0U;
         test_ready = 0U;
@@ -450,7 +554,7 @@ static uint8_t Man_HardwareOK(void)
 }
 
 /* MANUAL dung lai callback I2C1 va thanh ghi Current cua SEN0291.
- * Khong dung SenLog_Update trong MANUAL: bo ghi AUTO dung o 9.9 s. */
+ * Khong dung SenLog_Update trong MANUAL: bo ghi AUTO dung o 29.9 s. */
 static void Man_Current(uint32_t now)
 {
 	    /* Kiem tra dieu kien cho phep doc dien ap */
@@ -539,124 +643,30 @@ sen_run_state = 1U;
     }
 }
 
-/* Chay sau khi lay mau encoder, truoc khi tinh PI. */
-static void Man_Reset(uint8_t press,
-                      uint8_t stopped,
-                      uint8_t healthy)
+/* Sau khi huy AUTO, cho callback I2C cua AUTO ket thuc truoc khi
+ * cho MANUAL dung lai bus. Khong bo co giao dich dang chay. */
+static void Man_EndAutoBus(uint32_t now)
 {
-    reset_count++;
-
-    /* Kiem tra nut STOP */
-    if (Man_StopDown())
-    {
-        reset_dbg = 2U;
+    if (vib_phase == 2U || vib_phase == 4U || sen_run_state == 1U) {
+        if ((uint32_t)(now - auto_drain_ms) >= 50U && !reset_lock)
+            reset_lock = 11U;
         return;
     }
-
-    /* Khong cho phep nhan dong thoi START */
-    if (press != CB_NUT_RESET ||
-        panel_buttons != CB_NUT_RESET ||
-        HAL_GPIO_ReadPin(BTN_START_GPIO_Port,
-                         BTN_START_Pin) == GPIO_PIN_RESET)
-    {
-        reset_dbg = 1U;
-        return;
-    }
-
-    /* Xu ly tung loai loi */
-    switch (pi_fault)
-    {
-			        case BVQD_E13:
-            if (rpm_goi_y != 0U || !stopped || !healthy ||
-                !manual_current_ok || man_sensor_error ||
-                sen_run_state == 3U || dien_ap.ovf ||
-                !dien_ap.valid || dien_ap.fault ||
-                !BVQD_ResetThu(HAL_GetTick()))
-            {
-                reset_dbg = 9U;
-                return;
-            }
-            break;
-        case 0U:
-        case 9U:
-            /* Cho phep RESET ngay */
-            break;
-
-        case 1U:
-        case 2U:
-        case 4U:
-        case 5U:
-        case 7U:
-        case 8U:
-
-            if (rpm_goi_y != 0U)
-            {
-                reset_dbg = 3U;
-                return;
-            }
-
-            if (!stopped)
-            {
-                reset_dbg = 4U;
-                return;
-            }
-
-            if (!healthy)
-            {
-                reset_dbg = 5U;
-                return;
-            }
-
-            break;
-
-        default:
-            /* Giu khoa cac loi phan cung nghiem trong */
-            reset_dbg = 7U;
-            return;
-    }
-
-    if (app_mode == APP_IDLE && !pi_fault)
-    {
-        reset_dbg = 6U;
-        return;
-    }
-
-    /* Dung dong co va xoa trang thai PI */
-    Man_Coast(0U);
-
-    /* Kiem tra driver */
-    if (drv_status != DRV8871_OK)
-    {
-        pi_fault = 3U;
-        reset_dbg = 8U;
-        return;
-    }
-
-    /* Kiem tra loi I2C va LCD */
-    if (man_sensor_error || lcd_status != HAL_OK)
-    {
-        pi_fault = man_sensor_error ? 11U : 12U;
-        reset_dbg = 5U;
-        return;
-    }
-
-    /* Tro ve trang thai cho START */
-    app_mode = APP_MANUAL;
-    test_ready = 0U;
-
-    pi_fault = 0U;
-    speed_warn_seen = 0U;
-
-    /* Tat coi */
-    CanhBao_Bip(0U);
-
-    reset_dbg = 6U;
+    if ((vib_error || sen_run_state == 3U || senlog_error) && !reset_lock)
+        reset_lock = 11U;
+    vib_phase = 0U;
+    if (sen_run_state == 2U) sen_run_state = 0U;
+    auto_drain = 0U;
 }
+
 static void Man_Tick(uint32_t now)
 {
     uint8_t press = CanhBao_LayNhan();
     uint8_t stopped, healthy, start_allowed;
 
+    /* Du phong neu su kien da den nhung nguoi dung vua nha phim. */
+    if (press & CB_NUT_RESET) Man_ResetAll(1U);
+    if (reset_wait || reset_held || reset_lock) test_request = 0U;
     if (app_mode == APP_AUTO) {
         test_request = 0U;
         return;
@@ -699,31 +709,48 @@ static void Man_Tick(uint32_t now)
     panel_adc_ok = BienTro_HopLe(&pot);
     rpm_goi_y = BienTro_RPM(&pot);
     if (app_mode == APP_MANUAL) {
-        Man_Current(now);
-        if (!pi_fault && man_sensor_error) Man_Coast(11U);
-        if (!pi_fault && lcd_status != HAL_OK) Man_Coast(12U);
+        if (auto_drain) Man_EndAutoBus(now);
+        if (!auto_drain) Man_Current(now);
+        if (reset_wait) {
+            if (!reset_lock && man_sensor_error) reset_lock = 11U;
+            if (!reset_lock && lcd_status != HAL_OK) reset_lock = 12U;
+        } else {
+            if (!pi_fault && man_sensor_error) Man_Coast(11U);
+            if (!pi_fault && lcd_status != HAL_OK) Man_Coast(12U);
+        }
     }
 
     healthy = (uint8_t)(Man_HardwareOK() && Man_TempOK(now) &&
               panel_adc_ok && lcd_status == HAL_OK &&
               encoder_status == GA25_370_OK && !man_sensor_error);
-/* UU TIEN XU LY RESET */
 
-if ((panel_buttons | press) & CB_NUT_RESET)
-{
-    man_start_armed = 0U;
-    man_inputs_clear = 0U;
-
-    manual_ready = 0U;
-    test_request = 0U;
-
-    if (press & CB_NUT_RESET)
-    {
-        Man_Reset(press, stopped, healthy);
+    /* RESET da xu ly xong. Phan nay CHI quyet dinh khi nao duoc nhan
+     * START moi. Van lay mau khi dung. Khong xep hang lenh dang giu. */
+    if (reset_wait || reset_held || reset_lock) {
+        man_start_armed = 0U;
+        man_inputs_clear = 0U;
+        manual_ready = 0U;
+        test_request = 0U;
+        if (reset_lock || pi_fault || auto_drain || !stopped || !healthy)
+            return;
+        if (app_mode == APP_MANUAL) {
+            if (!manual_current_ok || sen_run_state == 3U ||
+                dien_ap.ovf || !dien_ap.valid || dien_ap.fault) return;
+            if (bvqd_thu.locked && !BVQD_ResetThu(now)) return;
+        }
+        if (reset_held || panel_buttons || press || Man_StopDown() ||
+            HAL_GPIO_ReadPin(BTN_START_GPIO_Port, BTN_START_Pin) == GPIO_PIN_RESET ||
+            HAL_GPIO_ReadPin(BTN_RESET_GPIO_Port, BTN_RESET_Pin) == GPIO_PIN_RESET)
+            return;
+        reset_wait = 0U;
+        if (app_mode == APP_IDLE && reset_auto_ready) {
+            speed_setpoint = 30.0f;
+            test_ready = 1U;
+        }
+        reset_auto_ready = 0U;
+        return;
     }
 
-    return;
-}
     if (manual_running) {
         manual_ready = 0U;
         if (control_dt_ms > manual_dt_max_ms) manual_dt_max_ms = control_dt_ms;
@@ -777,7 +804,7 @@ static void Man_TempText(char *buf, size_t len, float c)
 
 static const char *Man_Msg(void)
 {
-	    if (pi_fault == BVQD_E13) return "E13 THU QUA DONG";
+	    if (pi_fault == BVQD_E13) return "E13 THU QUA DONG R4";
     if (!pi_fault && manual_running && bvqd_thu.warning)
         return "THU CANH BAO DONG";
     if (pi_fault) {
@@ -797,8 +824,15 @@ static const char *Man_Msg(void)
         default: return "LOI HE THONG";
         }
     }
-    if (test_done) return "AUTO XONG - RESET BO";
+    if (reset_lock) {
+        static char lock_msg[21];
+        snprintf(lock_msg, sizeof(lock_msg), "KHOA START E%02u", (unsigned)reset_lock);
+        return lock_msg;
+    }
+    if (reset_held) return "RESET R4 - DANG CHO";
+    if (test_done) return "AUTO XONG - RESET";
     if (Man_StopDown()) return "STOP";
+    if (reset_wait) return "CHO MO KHOA START";
     if (speed_warn) return "CANH BAO TOC DO";
     if (manual_running)
 {
@@ -964,7 +998,7 @@ else if (bao == 2U)
         if (test_request) {
             LCD2004_Clear(&lcd);
             LCD2004_SetLine(&lcd, 1U, "AUTO - MATLAB");
-            LCD2004_SetLine(&lcd, 2U, "60 > 90 > 60 RPM");
+            LCD2004_SetLine(&lcd, 2U, "30>60>90>60>30 RPM");
         } else {
             Man_Draw();
         }
@@ -1171,8 +1205,8 @@ static void Temp_Service(void)
 
     if (test_running &&
         !pi_fault &&
-        row.ms < 10000U &&
-        ds_log_count < 10U)
+        row.ms < AUTO_RUN_MS &&
+        ds_log_count < AUTO_TEMP_COUNT)
     {
         ds_log[ds_log_count++] = row;
     }
@@ -1249,7 +1283,7 @@ static void Motor_SendTelemetry(void)
 
     uint32_t now = HAL_GetTick();
     int n;
-		if (app_mode == APP_MANUAL && !busy)
+		if (app_mode == APP_MANUAL && !busy && !reset_end_pending)
 {
     return;
 }
@@ -1280,8 +1314,19 @@ static void Motor_SendTelemetry(void)
 
         return;
     }
-    /* Khi motor chay: gui du lieu rung va dong */
-    if (test_running || test_done || pi_fault)
+    /* Khi RESET ngat AUTO: ket thuc MOT lan, khong phat END thanh cong
+     * cho luot bi huy. Khong cat ngang dong UART dang gui. */
+    if (reset_end_pending) {
+        n = snprintf(buffer, sizeof(buffer),
+            "END,%lu,%lu,%lu,%u,%u,%u,%lu,%u\r\n",
+            (unsigned long)vib_count, (unsigned long)vib_skip,
+            (unsigned long)senlog_count, (unsigned)reset_end_code,
+            (unsigned)senlog_error, (unsigned)vib_error,
+            (unsigned long)control_dt_max_ms, (unsigned)reset_end_warn);
+        reset_end_pending = 0U;
+        auto_end_queued = 1U;
+    }
+    else if (test_running || test_done || pi_fault)
 {
     /* Kiem tra yeu cau gui nhiet do */
 
@@ -1292,6 +1337,7 @@ static void Motor_SendTelemetry(void)
     if (n == 0)
     {
         n = Vib_Line(buffer, sizeof(buffer));
+        if (n > 0 && (test_done || pi_fault)) auto_end_queued = 1U;
     }
 
     if (n == 0)
@@ -1537,6 +1583,7 @@ Error_Handler();
   MX_ADC1_Init();
   MX_I2C4_Init();
   /* USER CODE BEGIN 2 */
+TMV3_KiemTra();
 /* Khoi tao khoi canh bao */
 
 CanhBao_Init();
@@ -1779,7 +1826,7 @@ if ((uint32_t)(now - pi_last_tick) < 10U)
         continue;
     }
 
-    ManVib_Task(now);
+    if (!auto_drain) ManVib_Task(now);
 
     Motor_SendTelemetry();
 
@@ -1830,17 +1877,24 @@ if (encoder_status == GA25_370_OK)
 }
 else if (encoder_status != GA25_370_NO_NEW_SAMPLE)
 {
-    pi_fault = 2U;
+    if (!reset_wait) pi_fault = 2U;
 }
 
+/* Khong bao lai cung E13 thu da xac nhan khi dang dung. */
+reset_ver = 4U;
 Man_Tick(now);
 if (app_mode == APP_MANUAL &&
-    BVQD_ThuTruocPI(now, manual_running, pi_fault))
+    BVQD_ThuTruocPI(now, manual_running, pi_fault) &&
+    !(reset_wait && !manual_running))
 {
+    reset_dbg = 0U;
+    reset_src = 0U;
+    reset_demo = 0U;
     Man_Coast(BVQD_E13);
 }
 /* AUTO chi duoc chon khi khoi dong moi, truoc START tay. */
 if (app_mode == APP_IDLE && test_request == 1U &&
+    !reset_wait && !reset_lock && !reset_held &&
     man_start_armed && man_inputs_clear && !Man_StopDown() &&
     (uint32_t)(now - ds_epoch) >= 1000U)
 {
@@ -1864,6 +1918,7 @@ if (app_mode == APP_IDLE && test_request == 1U &&
 
             test_done = 0U;
             test_start_tick = now;
+            control_dt_max_ms = 0U; /* Chi tinh do tre tu dau luot AUTO nay. */
             pi_last_tick = now;
             ds_log_count = 0U;
             test_ready = 0U;
@@ -1873,10 +1928,10 @@ if (app_mode == APP_IDLE && test_request == 1U &&
         }
     }
 }
-/* Dung chung PI, khong dung bo dem 10 s cua AUTO cho MANUAL. */
+/* Dung chung PI, khong dung bo dem 30 s cua AUTO cho MANUAL. */
 if ((test_running || manual_running) && !pi_fault)
 {
-    if (test_running && (uint32_t)(now - test_start_tick) >= 10000U)
+    if (test_running && (uint32_t)(now - test_start_tick) >= AUTO_RUN_MS)
     {
         drv_status = DRV8871_Coast(&hDRV8871);
         duty_percent = 0.0f;
@@ -1890,11 +1945,14 @@ if ((test_running || manual_running) && !pi_fault)
         if (rpm < -10.0f) {
             pi_fault = 1U;
         } else {
-            /* Lich AUTO 60/90/60. Man_Tick da dat setpoint neu dang chay tay. */
+            /* Lich AUTO 30/60/90/60/30. Man_Tick da dat setpoint neu dang chay tay. */
             if (test_running) {
                 uint32_t elapsed = now - test_start_tick;
-                speed_setpoint = (elapsed >= 3000U && elapsed < 6000U)
-                               ? 90.0f : 60.0f;
+                if      (elapsed <  6000U) speed_setpoint = 30.0f;
+                else if (elapsed < 12000U) speed_setpoint = 60.0f;
+                else if (elapsed < 18000U) speed_setpoint = 90.0f;
+                else if (elapsed < 24000U) speed_setpoint = 60.0f;
+                else                       speed_setpoint = 30.0f;
             }
             dt = 0.01f;
             speed_error = speed_setpoint - rpm;
@@ -2014,7 +2072,7 @@ if (app_mode != APP_AUTO)
         rpm_lcd = 0.0f;
     }
 }
-/* MANUAL su dung Man_Current, AUTO su dung bo ghi 99 mau. */
+/* MANUAL su dung Man_Current, AUTO su dung bo ghi 299 mau. */
 if (app_mode != APP_MANUAL) SenLog_Update(now);
 
 /* Yeu cau doc gia toc moi 10 ms */
