@@ -21,7 +21,7 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "tmv3_kiem_tra.h"
+#include "tmv3_auto.h"
 #include "ADXL345.h"
 #include "SEN0291.h"
 #include "DRV8871.h"
@@ -344,6 +344,466 @@ static void MX_I2C4_Init(void);
 #include "vib_pi.h"
 #include "vib_manual.h"
 
+/* TinyML V3 - chi quan sat phien AUTO 30 s.
+ * 0 cho, 1 dang phan tich, 2 da chot ket qua, 3 huy/khong hop le.
+ * Nhan 0 Normal, 1 Load, 2 Imbalance, 3 Stall, 255 chua co nhan.
+ * Watch chi doc. Khong dieu khien PWM, START, STOP hay xoa loi.
+ */
+#if AUTO_RUN_MS != 30000U || TM_H755_MODEL_VERSION != 3 || TM_H755_CLASSES != 4
+#error "TinyML V3 requires the 30 s AUTO firmware and four classes"
+#endif
+volatile uint32_t ai_tu_kiem_tra = 0U;
+volatile uint32_t ai_trang_thai = 0U;
+volatile uint32_t ai_ma_loi = 0U;
+volatile uint32_t ai_so_mau = 0U;
+volatile uint32_t ai_so_cua_so = 0U;
+volatile uint32_t ai_nhan_2s = TM_INVALID;
+volatile uint32_t ai_nhan_cuoi = TM_INVALID;
+volatile uint32_t ai_so_dong_y = 0U;
+volatile uint32_t ai_can_xem = 0U;
+volatile float ai_diem_pct = 0.0f;
+volatile float ai_diem_2s_pct = 0.0f;
+volatile uint8_t ai_ds_nhan[10] = {255,255,255,255,255,255,255,255,255,255};
+
+static TMV3_Run ai_run;
+static struct {
+    uint32_t ms, vib_ms, i_ms;
+    long ref10, rpm10, pwm10, ma;
+    int x, y, z;
+    uint8_t pending;
+} ai_sample;
+
+static void AI_Huy(uint32_t code)
+{
+    if (ai_trang_thai != 1U) return;
+    ai_sample.pending = 0U;
+    TMV3_Abort(&ai_run);
+    ai_nhan_cuoi = TM_INVALID;
+    ai_diem_pct = 0.0f;
+    ai_so_dong_y = 0U;
+    ai_can_xem = 1U;
+    ai_ma_loi = code;
+    ai_trang_thai = 3U;
+}
+
+static void AI_BatDau(void)
+{
+    unsigned j;
+    TMV3_Begin(&ai_run);
+    ai_sample.pending = 0U;
+    ai_so_mau = 0U;
+    ai_so_cua_so = 0U;
+    ai_diem_2s_pct = 0.0f;
+    ai_nhan_2s = TM_INVALID;
+    ai_nhan_cuoi = TM_INVALID;
+    ai_so_dong_y = 0U;
+    ai_diem_pct = 0.0f;
+    ai_can_xem = 0U;
+    ai_ma_loi = 0U;
+    for (j = 0U; j < 10U; ++j) ai_ds_nhan[j] = TM_INVALID;
+    ai_trang_thai = 1U;
+    if (ai_tu_kiem_tra != 1U) AI_Huy(1U);
+}
+
+/* Chup dung cac truong nguyen cua goi V sau khi Vib_Line tao goi.
+ * Khong danh dau mau dong moi dua vao tri so mA. TMV3_Record so moc i_ms.
+ * Ca producer va consumer deu chay trong vong lap chinh, khong o ngat. */
+static void AI_NhanMau(void)
+{
+    if (ai_trang_thai != 1U) return;
+    if (ai_sample.pending) { AI_Huy(3U); return; }
+    ai_sample.ms = pi_last_tick - test_start_tick;
+    ai_sample.vib_ms = vib_ms;
+    ai_sample.i_ms = senlog_last.time_ms;
+    ai_sample.ref10 = (long)(speed_setpoint * 10.0f);
+    ai_sample.rpm10 = (long)(rpm * 10.0f);
+    ai_sample.pwm10 = (long)(duty_percent * 10.0f);
+    ai_sample.ma = senlog_last.current_mA;
+    ai_sample.x = Vib_Axis(0U);
+    ai_sample.y = Vib_Axis(2U);
+    ai_sample.z = Vib_Axis(4U);
+    ai_sample.pending = 1U;
+}
+
+static void AI_CapNhatCuaSo(void)
+{
+    unsigned idx, label;
+    if (ai_run.count == ai_so_cua_so || !ai_run.count || ai_run.count > 10U)
+        return;
+    idx = ai_run.count - 1U;
+    label = ai_run.cls[idx];
+    if (label >= 4U) { AI_Huy(4U); return; }
+    ai_ds_nhan[idx] = (uint8_t)label;
+    ai_nhan_2s = label;
+    ai_diem_2s_pct = ai_run.score[idx][label] * 100.0f;
+    ai_so_cua_so = ai_run.count;
+}
+
+/* Chi xu ly mot mau khi con thoi gian truoc ky PI ke tiep.
+ * Neu khong kip, bao loi AI rieng thay vi cho hoac ghi de mau. */
+static void AI_XuLyMau(void)
+{
+    if (ai_trang_thai != 1U || !ai_sample.pending) return;
+    if (test_running && (uint32_t)(HAL_GetTick() - pi_last_tick) >= 8U) return;
+    ai_sample.pending = 0U;
+    TMV3_Record(&ai_run, ai_sample.ms, ai_sample.ref10, ai_sample.rpm10,
+                ai_sample.pwm10, ai_sample.vib_ms, ai_sample.x, ai_sample.y,
+                ai_sample.z, ai_sample.i_ms, ai_sample.ma);
+    ai_so_mau = ai_run.rows;
+    if (ai_run.state != 1U) { AI_Huy(4U); return; }
+    AI_CapNhatCuaSo();
+}
+
+/* Chi chot sau khi da goi Coast thanh cong. Khong cho AI tri hoan dung. */
+static void AI_KetThuc(void)
+{
+    uint8_t label;
+    if (ai_trang_thai != 1U || test_running) return;
+    if (!test_done || pi_fault || vib_error || senlog_error) {
+        AI_Huy(2U);
+        return;
+    }
+    AI_XuLyMau();
+    if (ai_trang_thai != 1U) return;
+    if (ai_run.rows != vib_count) { AI_Huy(5U); return; }
+    label = TMV3_Finish(&ai_run);
+    if (label >= 4U || ai_run.count != 10U) { AI_Huy(5U); return; }
+    AI_CapNhatCuaSo();
+    if (ai_trang_thai != 1U) return;
+    ai_nhan_cuoi = label;
+    ai_diem_pct = ai_run.mean[label] * 100.0f;
+    ai_so_dong_y = ai_run.valid;
+    ai_can_xem = (ai_run.valid < 7U || ai_run.mean[label] < 0.60f ||
+                  speed_warn_seen || label == TM_STALL) ? 1U : 0U;
+    ai_trang_thai = 2U;
+}
+
+/* Toi da 20 ky tu. Giu dong 4 danh cho canh bao va RESET. */
+static void AI_DongLCD(char *s, size_t capacity)
+{
+    static const char *const names[4] = {"NORMAL","LOAD","IMBALANCE","STALL"};
+    const unsigned label = (unsigned)ai_nhan_cuoi;
+    if (ai_trang_thai == 2U && label < 4U) {
+        const unsigned p = (unsigned)(ai_diem_pct * 10.0f + 0.5f);
+        (void)snprintf(s, capacity, "AI%s%s %u.%u%%",
+                       ai_can_xem ? "! " : " ", names[label], p/10U, p%10U);
+    } else {
+        (void)snprintf(s, capacity, "AI CHUA DAT L%u", (unsigned)ai_ma_loi);
+    }
+}
+
+/* TinyML V4 / MANUAL. Chi doc cac mau da co. Khong dieu khien motor.
+ * Dung cung TM_Add / TM4_EndCore nhu AUTO, khong goi TMV3_Record vi MANUAL
+ * khong co lich 5 bac. Moi cua so doc lap, khong trung nhau.
+ * Watch: bien ai_m_* chi doc. ai_* cua AUTO duoc giu rieng. */
+#ifndef TM_V4_RANGE_30_90
+#error "Use CM7/Core/Inc/tinyml_h755.h from the 30..90 package"
+#endif
+#define AI_M_MS          2000U
+#define AI_M_MIN_PCT       60.0f  /* Chi la quy uoc hien thi, chua hieu chuan. */
+
+/* Chi loc phep chon moc AI trong dai 30..90 RPM.
+ * SET cua PI, bien tro, PWM va dieu kien dung giu nguyen. */
+#define AIM_NEAR_RPM       2U
+#define AIM_NEAR_MS      250U
+
+enum {
+    AIM_STOP=0, AIM_OTHER=1, AIM_SETTLE=2, AIM_COLLECT=3,
+    AIM_OK=4, AIM_REJECT=5, AIM_SELFTEST=6, AIM_UNSURE=7
+};
+volatile uint32_t ai_m_trang_thai = AIM_STOP;
+volatile uint32_t ai_m_set = 0U;
+volatile uint32_t ai_m_nhan = TM_INVALID;      /* 255 neu khong cong bo nhan */
+volatile uint32_t ai_m_nhan_2s = TM_INVALID;   /* argmax tho truoc loc diem */
+volatile float ai_m_diem_pct = 0.0f;
+volatile uint32_t ai_m_so_cua_so = 0U;         /* da tinh diem, ke ca CHUA RO */
+volatile uint32_t ai_m_bo_qua = 0U;            /* so cua so bi loai */
+volatile uint32_t ai_m_nv = 0U, ai_m_ni = 0U;  /* cua so vua ket thuc */
+volatile uint32_t ai_m_loi = 0U;
+volatile uint32_t ai_m_tinh_us_max = 0U;  /* chi TM4_ManualEnd, TIM2 nhu DS18B20 */
+
+/* Them ai_m_kiem vao Watch va mo dau '+'. Giu sau STOP de doc an toan.
+ * Tu xoa khi nhan START hop le ke tiep. */
+typedef struct {
+    uint32_t set_min, set_max, dao_nhe;
+    uint32_t ngat_set, ngat_bao, ngat_tre;
+    uint32_t co_diem, chua_ro, bi_loai;
+    uint32_t loi_cu, nv_loi, ni_loi;
+} AI_M_Diag;
+volatile AI_M_Diag ai_m_kiem;
+volatile uint32_t ai_m_gan_dung = 0U;
+
+static void AI_M_StartDiag(unsigned set)
+{
+    const AI_M_Diag blank = {0};
+    static const TM4_Trial empty_trial = {0};
+    v4_luot = empty_trial;
+    ai_m_kiem = blank;
+    ai_m_kiem.set_min = set;
+    ai_m_kiem.set_max = set;
+}
+
+static struct {
+    TM_Window win;
+    uint32_t last_exact;
+    unsigned off_samples;
+    uint8_t near_set;
+    uint32_t start, last_i_seq, vib_errors, last_tick;
+    uint8_t collecting, active, bad;
+} aim;
+static uint32_t aim_i_seq;
+static int32_t aim_i_ma;
+
+/* Chi cap nhat khi Man_Current da chap nhan MOT giao dich Current.
+ * Khong dung gia tri trung binh tren LCD hay so sanh hai tri so mA. */
+static void AI_M_Current(int32_t ma)
+{
+    aim_i_ma = ma;
+    ++aim_i_seq;
+}
+
+static void AI_M_ClearLabel(unsigned state)
+{
+    ai_m_gan_dung = 0U;
+    ai_m_nhan = TM_INVALID;
+    ai_m_nhan_2s = TM_INVALID;
+    ai_m_diem_pct = 0.0f;
+    ai_m_trang_thai = state;
+}
+
+/* Huy ngay khi STOP, RESET, loi, doi moc AI hoac co canh bao uu tien.
+ * Trang thai cu khong the xuat hien lai khi nhan START ke tiep. */
+static void AI_M_Reset(uint32_t now, unsigned ref, unsigned state)
+{
+    aim.active = (state == AIM_SETTLE);
+    aim.collecting = aim.bad = 0U;
+    aim.last_exact = now;
+    aim.near_set = 0U;
+    aim.off_samples = 0U;
+    aim.start = now;
+    aim.last_tick = now - 1U;
+    aim.last_i_seq = aim_i_seq;
+    aim.vib_errors = man_vib_errors;
+    ai_m_set = ref;
+    ai_m_so_cua_so = ai_m_bo_qua = 0U;
+    ai_m_nv = ai_m_ni = ai_m_loi = 0U;
+    ai_m_tinh_us_max = 0U;
+    AI_M_ClearLabel(state);
+}
+
+/* Khong bao lai nhan cu neu da phat hien mot khoang du lieu bi loi. */
+static void AI_M_Bad(uint8_t reason)
+{
+    if (!aim.bad) {
+        aim.bad = reason;
+        ai_m_loi = reason;
+        AI_M_ClearLabel(AIM_REJECT);
+    }
+}
+
+/* Sau PI va bao ve. Chi cho phep mot dao dong ngan so voi moc that.
+ * Khoang cho tinh tu lan CUOI SET dung moc. Khong tu noi them thoi gian
+ * neu bien tro luan phien, vi du 59 -> 61 -> 59, ma khong ve 60. */
+static void AI_M_Tick(uint32_t now)
+{
+    const unsigned set = rpm_goi_y;
+    unsigned ref = set;
+    unsigned state = AIM_SETTLE;
+    if (set < ai_m_kiem.set_min) ai_m_kiem.set_min = set;
+    if (set > ai_m_kiem.set_max) ai_m_kiem.set_max = set;
+
+    if (app_mode != APP_MANUAL || !manual_running || pi_fault ||
+        reset_lock || reset_wait || reset_held || speed_warn || bvqd_thu.warning)
+        state = AIM_STOP;
+    else if (ai_tu_kiem_tra != 1U) state = AIM_SELFTEST;
+    else if (speed_setpoint != (float)set) state = AIM_OTHER;
+    else if (TM_SpeedIndex(set) < 0) {
+        /* Nhay qua bien 1 RPM toi da 30 ms. Chi giu moc thoi gian,
+         * bo mau ngoai dai va an nhan ngay. Khong du doan ngoai dai. */
+        if (aim.active && !aim.bad &&
+            ((ai_m_set == 30U && set == 29U) || (ai_m_set == 90U && set == 91U)) &&
+            (uint32_t)(now - aim.last_exact) <= 30U) {
+            if (!aim.near_set) ++ai_m_kiem.dao_nhe;
+            aim.near_set = 1U;
+            ref = ai_m_set;
+            AI_M_ClearLabel(AIM_OTHER);
+        } else state = AIM_OTHER;
+    } else if (aim.active && set != ai_m_set &&
+             set + AIM_NEAR_RPM >= ai_m_set && set <= ai_m_set + AIM_NEAR_RPM &&
+             (uint32_t)(now - aim.last_exact) <= AIM_NEAR_MS) {
+        if (!aim.near_set) ++ai_m_kiem.dao_nhe;
+        aim.near_set = 1U;
+        ref = ai_m_set;
+    } else {
+        aim.last_exact = now;
+        aim.near_set = 0U;
+    }
+
+    if (state != AIM_SETTLE) {
+        if (aim.active) {
+            if (state == AIM_OTHER) ++ai_m_kiem.ngat_set;
+            if (speed_warn || bvqd_thu.warning) ++ai_m_kiem.ngat_bao;
+        }
+        if (ai_m_trang_thai != state || aim.active)
+            AI_M_Reset(now, 0U, state);
+        return;
+    }
+    if (!aim.active || ai_m_set != ref) {
+        if (aim.active) ++ai_m_kiem.ngat_set;
+        AI_M_Reset(now, ref, AIM_SETTLE);
+        return;
+    }
+    if (ai_m_trang_thai == AIM_OTHER && TM_SpeedIndex(set) >= 0)
+        ai_m_trang_thai = aim.collecting ? AIM_COLLECT : AIM_SETTLE;
+    if (!aim.collecting) return;
+    if (!manual_current_ok || man_sensor_error || dien_ap.ovf ||
+        (uint32_t)(now - man_last_current) > 200U) AI_M_Bad(1U);
+    if (man_vib_errors != aim.vib_errors || man_vib_timeout ||
+        (uint32_t)(now - mv_last_sample) > 50U) AI_M_Bad(2U);
+    if (encoder_status != GA25_370_OK || control_dt_ms >= 20U) AI_M_Bad(3U);
+    if ((uint32_t)(now - aim.start) >= AI_M_MS + 50U) AI_M_Bad(4U);
+}
+
+static void AI_M_Close(void)
+{
+    float p[4];
+    uint8_t top = TM_INVALID;
+    ai_m_nv = aim.win.n;
+    ai_m_ni = aim.win.ni;
+    if (!aim.bad && (aim.win.n < 180U || aim.win.n > 210U ||
+                     aim.win.ni < 18U || aim.win.ni > 22U ||
+                     aim.win.last_ms < AI_M_MS - 50U)) AI_M_Bad(5U);
+    /* Khong cong bo neu qua nua so mau rung co SET lech moc. */
+    if (!aim.bad && aim.off_samples * 2U > aim.win.n) AI_M_Bad(7U);
+    if (!aim.bad) {
+        const uint16_t t0 = (uint16_t)__HAL_TIM_GET_COUNTER(&htim2);
+        uint16_t us;
+        top = TM4_ManualEnd(&aim.win, p);
+        us = (uint16_t)((uint16_t)__HAL_TIM_GET_COUNTER(&htim2) - t0);
+        if (us > ai_m_tinh_us_max) ai_m_tinh_us_max = us;
+        if (top >= 4U) AI_M_Bad(6U);
+    }
+    if (aim.bad) {
+        ++ai_m_bo_qua;
+        ++ai_m_kiem.bi_loai;
+        ai_m_kiem.loi_cu = aim.bad;
+        ai_m_kiem.nv_loi = aim.win.n;
+        ai_m_kiem.ni_loi = aim.win.ni;
+        return;
+    }
+    ai_m_loi = 0U;
+    ai_m_gan_dung = (aim.off_samples != 0U) ? 1U : 0U;
+    ai_m_nhan_2s = top;
+    ai_m_diem_pct = 100.0f * p[top];
+    if (ai_m_diem_pct < AI_M_MIN_PCT) {
+        ai_m_nhan = TM_INVALID;
+        ai_m_trang_thai = AIM_UNSURE;
+        ++ai_m_kiem.chua_ro;
+    } else {
+        ai_m_nhan = top;
+        ai_m_trang_thai = AIM_OK;
+    }
+    ++ai_m_so_cua_so;
+    ++ai_m_kiem.co_diem;
+}
+
+/* Goi trong thoi gian trong giua hai lan PI. Khong tinh trong ngat.
+ * Chot cua so truoc, sau do moi cho mau o bien trai vao cua so ke tiep.
+ * Moi chu ky chi xu ly toi da mot mau XYZ. Neu thieu mau thi bo cua so,
+ * khong cho doi, khong noi suy, khong phat lai mau gia toc hay dong cu. */
+static void AI_M_Service(uint8_t have_xyz)
+{
+    uint32_t t, offset;
+    unsigned fresh;
+    if (!aim.active || !manual_running || pi_fault) return;
+    if (TM_SpeedIndex(rpm_goi_y) < 0 || ai_m_trang_thai == AIM_OTHER) {
+        aim.last_i_seq = aim_i_seq;
+        return;
+    }
+    t = pi_last_tick;
+    if (!have_xyz && aim.last_tick == t) return;
+    if ((uint32_t)(HAL_GetTick() - t) >= 8U) return;
+    aim.last_tick = t;
+    offset = (uint32_t)(t - aim.start);
+    if (offset >= AI_M_MS) {
+        if (aim.collecting) AI_M_Close();
+        else ai_m_trang_thai = AIM_COLLECT;
+        aim.start += AI_M_MS;
+        offset -= AI_M_MS;
+        if (offset > 50U) {  /* khong chay bu nhieu cua so */
+            ++ai_m_kiem.ngat_tre;
+            /* Khong bat dau ngoai dai 30..90 RPM. */
+            if (TM_SpeedIndex(rpm_goi_y) < 0)
+                AI_M_Reset(t, 0U, AIM_OTHER);
+            else AI_M_Reset(t, rpm_goi_y, AIM_SETTLE);
+            return;
+        }
+        aim.collecting = 1U;
+        aim.off_samples = 0U;
+        aim.bad = 0U;
+        aim.vib_errors = man_vib_errors;
+        TM_Begin(&aim.win, ai_m_set);
+    }
+    if (!have_xyz || mv_cycle != t) return;
+
+    fresh = (aim.last_i_seq != aim_i_seq);
+    aim.last_i_seq = aim_i_seq;
+    if (!aim.collecting || aim.bad) return;
+    if (!manual_current_ok || man_sensor_error || dien_ap.ovf ||
+        (uint32_t)(t - man_last_current) > 200U) { AI_M_Bad(1U); return; }
+    if (man_vib_timeout || man_vib_errors != aim.vib_errors ||
+        (!aim.win.n && offset > 50U)) { AI_M_Bad(2U); return; }
+    if (encoder_status != GA25_370_OK || !isfinite(rpm) || !isfinite(duty_percent) ||
+        duty_percent < 0.0f || duty_percent > 40.0f) {
+        AI_M_Bad(3U);
+        return;
+    }
+    /* Vib_Line (AUTO) cat ve 0.1 RPM va 0.1 diem phan tram truoc khi gui. */
+    if (aim.near_set) ++aim.off_samples;
+    TM_Add(&aim.win, offset, ai_m_set,
+           (float)Vib_Axis(0U)*0.0039f, (float)Vib_Axis(2U)*0.0039f,
+           (float)Vib_Axis(4U)*0.0039f, (float)(long)(rpm*10.0f)/10.0f,
+           (float)(long)(duty_percent*10.0f)/10.0f, fresh, (float)aim_i_ma);
+    if (aim.win.bad) AI_M_Bad(4U);
+}
+
+/* Man_Msg xu ly STOP, loi va canh bao truoc khi goi ham nay. */
+static const char *AI_M_Line(void)
+{
+    static const char *const name[4] = {"NORMAL","LOAD","IMBALANCE","STALL"};
+    static char line[21];
+    const unsigned label = (unsigned)ai_m_nhan;
+    const unsigned d = (unsigned)(ai_m_diem_pct * 10.0f + 0.5f);
+    switch (ai_m_trang_thai) {
+    case AIM_OTHER:    return "AI: SET 30-90 RPM";
+    case AIM_SETTLE: {
+        const uint32_t elapsed = HAL_GetTick() - aim.start;
+        const unsigned deci = (elapsed < AI_M_MS) ?
+            (unsigned)((AI_M_MS - elapsed + 99U) / 100U) : 0U;
+        (void)snprintf(line, sizeof(line), "AI CHO ON DINH %u.%us",
+                       deci/10U, deci%10U);
+        return line;
+    }
+    case AIM_COLLECT:  return "AI DANG DO 2s";
+    case AIM_REJECT:
+        if (ai_m_loi == 7U) return "AI GIU SET ON DINH";
+        (void)snprintf(line, sizeof(line), "AI KIEM TRA MAU L%u",
+                       (unsigned)(ai_m_loi % 10U));
+        return line;
+    case AIM_SELFTEST: return "AI LOI TU KIEM TRA";
+    case AIM_UNSURE:
+        (void)snprintf(line, sizeof(line), "AI CHUA RO %u.%u%%", d/10U, d%10U);
+        return line;
+    case AIM_OK:
+        if (label >= 4U) return "AI KIEM TRA MAU";
+        (void)snprintf(line, sizeof(line), "AI%s%s %u.%u%%",
+                       label == TM_STALL ? "! " : (ai_m_gan_dung ? "* " : " "),
+                       name[label], d/10U, d%10U);
+        return line;
+    default: return "MANUAL";
+    }
+}
+
 /* ========================================= */
 /* BO LOC TRUNG BINH TRUOT CHO LCD           */
 /* ========================================= */
@@ -416,6 +876,7 @@ static void Man_Coast(uint8_t reason)
     if (drv_status != DRV8871_OK) reason = 3U;
     if (!pi_fault && reason) pi_fault = reason;
     manual_running = 0U;
+    AI_M_Reset(0U, 0U, AIM_STOP);
     manual_ready = 0U;
     man_start_armed = 0U;
     man_inputs_clear = 0U;
@@ -455,6 +916,7 @@ static void Man_ResetAll(uint8_t src)
     /* Dung truoc khi xu ly hien thi. Man_Coast xoa PWM, PI va lenh START. */
     test_running = 0U;
     Man_Coast(0U);
+    AI_Huy(2U);
     man_last_stop = now;
     man_last_motion = now;
     reset_wait = 1U;
@@ -538,6 +1000,7 @@ static void Man_StopCheck(void)
         test_done = 0U;
         test_ready = 0U;
         Man_Coast(10U);
+        AI_Huy(2U);
     }
 }
 
@@ -617,6 +1080,7 @@ if (sen_run_state == 2U)
 /* Gui mau dong dien moi cho thu vien bao ve */
 
 BaoVe_NhanDong(man_tx_ms, sen_run_current_mA);
+    AI_M_Current(sen_run_current_mA);
     sen_run_state = 0U;
 }
     if (sen_run_state == 3U ||
@@ -790,6 +1254,7 @@ static void Man_Tick(uint32_t now)
         speed_error = 0.0f;
         man_last_motion = now;
         manual_dt_max_ms = 0U;
+        AI_M_StartDiag(rpm_goi_y);
         manual_running = 1U;
     }
 }
@@ -834,25 +1299,7 @@ static const char *Man_Msg(void)
     if (Man_StopDown()) return "STOP";
     if (reset_wait) return "CHO MO KHOA START";
     if (speed_warn) return "CANH BAO TOC DO";
-    if (manual_running)
-{
-    static char msg[21];
-    unsigned long mg;
-
-    if (!man_vib_valid)
-    {
-        return "MANUAL RMS: ---";
-    }
-
-    mg = (unsigned long)(man_vib_rms_g * 1000.0f + 0.5f);
-
-    snprintf(msg, sizeof(msg),
-             "MANUAL RMS: %lu.%03lu g",
-             mg / 1000UL,
-             mg % 1000UL);
-
-    return msg;
-}
+    if (manual_running) return AI_M_Line();
     if (!Man_HardwareOK()) return "KIEM TRA CAM BIEN";
     if (!Man_TempOK(HAL_GetTick())) return "CHO 2 DS18B20";
     if (!panel_adc_ok) return "KIEM TRA ADC";
@@ -909,6 +1356,8 @@ else
              ref, speed_text);
 }
 
+if (test_done && !test_running && !pi_fault && !reset_lock && app_mode == APP_AUTO)
+    AI_DongLCD(s, sizeof(s));
 LCD2004_SetLine(&lcd, 1U, s);
 
 /* Hien thi dong dien sau khi loc */
@@ -938,7 +1387,15 @@ else
 
 LCD2004_SetLine(&lcd, 2U, s);
 
-    if (Man_TempOK(HAL_GetTick())) {
+    /* Khi chay tay, dong 3 luan phien 4 s nhiet do va 2 s RMS.
+     * Dong 4 luon danh cho AI hoac thong bao uu tien cua he thong. */
+    if (manual_running && man_vib_valid && !pi_fault && !speed_warn &&
+        !bvqd_thu.warning && Man_TempOK(HAL_GetTick()) &&
+        (HAL_GetTick() % 6000U) >= 4000U) {
+        unsigned long mg = (unsigned long)(man_vib_rms_g * 1000.0f + 0.5f);
+        (void)snprintf(s, sizeof(s), "RMS RUNG: %lu.%03lu g", mg/1000UL, mg%1000UL);
+        LCD2004_SetLine(&lcd, 3U, s);
+    } else if (Man_TempOK(HAL_GetTick())) {
         Man_TempText(tm, sizeof(tm), temperature_C);
         Man_TempText(ta, sizeof(ta), ambient_C);
         snprintf(s, sizeof(s), "Tm:%s Ta:%s C", tm, ta);
@@ -1337,6 +1794,9 @@ static void Motor_SendTelemetry(void)
     if (n == 0)
     {
         n = Vib_Line(buffer, sizeof(buffer));
+        if (test_running && !pi_fault && n > 1 && (size_t)n < sizeof(buffer)
+            && buffer[0] == 'V' && buffer[1] == ',')
+            AI_NhanMau();
         if (n > 0 && (test_done || pi_fault)) auto_end_queued = 1U;
     }
 
@@ -1583,7 +2043,8 @@ Error_Handler();
   MX_ADC1_Init();
   MX_I2C4_Init();
   /* USER CODE BEGIN 2 */
-TMV3_KiemTra();
+/* Test nho 4 nhan. Khong phat lai file mau, khong ghi PWM. */
+ai_tu_kiem_tra = TM_SelfTest();
 /* Khoi tao khoi canh bao */
 
 CanhBao_Init();
@@ -1826,11 +2287,18 @@ if ((uint32_t)(now - pi_last_tick) < 10U)
         continue;
     }
 
-    if (!auto_drain) ManVib_Task(now);
+    if (!auto_drain && app_mode == APP_MANUAL) {
+        /* ManVib_Add tang bo dem ngay sau khi dung xong vib_buf.
+         * Cung vong lap, truoc lan doc ke tiep, dung lai dung 6 byte nay. */
+        const uint32_t before = man_vib_count;
+        ManVib_Task(now);
+        AI_M_Service((uint8_t)(man_vib_count != before && man_vib_count != 0U));
+    }
 
     Motor_SendTelemetry();
 
     Temp_Service();
+    if (ai_sample.pending && test_running && !pi_fault) AI_XuLyMau();
 
     continue;
 }
@@ -1925,6 +2393,7 @@ if (app_mode == APP_IDLE && test_request == 1U &&
             app_mode = APP_AUTO;
             manual_ready = 0U;
             test_running = 1U;
+            AI_BatDau();
         }
     }
 }
@@ -1990,7 +2459,9 @@ if (pi_fault != 0U)
     test_running = 0U;
     test_ready = 0U;
     test_done = 0U;
+    AI_Huy(2U);
 }
+if (test_done && !test_running && ai_trang_thai == 1U) AI_KetThuc();
 SpeedWarning_Update(now);
 /* ========================================= */
 /* GIAM SAT BAO VE DONG CO - BUOC 2.1        */
@@ -2049,7 +2520,8 @@ if (app_mode == APP_MANUAL)
     /* Cap nhat thu vien bao ve */
 
     BaoVe_Update(now, &in);
-		BVQD_GiamSat(now);
+    BVQD_GiamSat(now);
+    if (manual_running) AI_M_Tick(now);
 }
 /* ========================================= */
 /* LOC TOC DO HIEN THI LCD                   */
