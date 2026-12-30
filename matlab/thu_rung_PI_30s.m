@@ -424,7 +424,7 @@ T = table(seq,t_pi,ref,rpm,pwm,t_vib,...
 % TAO TEN FILE CSV
 % ==========================================
 
-folder = 'D:\D_\do_an2\dulieu\Normal1';
+folder = 'D:\D_\do_an2\dulieu\test';
 
 if ~exist(folder,'dir')
     mkdir(folder);
