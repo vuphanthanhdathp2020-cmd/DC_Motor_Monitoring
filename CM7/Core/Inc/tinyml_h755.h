@@ -1,5 +1,12 @@
 #ifndef TINYML_H755_V3_H
 #define TINYML_H755_V3_H
+#define TM_V4_RANGE_30_90 1
+/* H755 MANUAL V4 experimental. Integer SET 30..90 RPM.
+   Keep V3 tm_params.h. Piecewise linear interpolation of transformed
+   feature means and standard deviations between 30, 60 and 90 RPM.
+   No extrapolation. This classifier is not a motor protection function.
+   v4_luot counts scored MANUAL windows since the last accepted START.
+   v4_45 and v4_75 retain separate totals since boot. */
 /* C99 | passive monitor. No HAL, motor commands, dynamic memory or serial I/O.
    Include this header with its V3 tm_params.h. See DOC_TRUOC.txt for units. */
 #include <math.h>
@@ -17,7 +24,8 @@ typedef struct {
 } TM_Window;
 
 static inline int TM_SpeedIndex(unsigned ref) {
-    return ref==30u ? 0 : (ref==60u ? 1 : (ref==90u ? 2 : -1));
+    if (ref < 30u || ref > 90u) return -1;
+    return (int)((ref-30u)/30u);
 }
 
 /* Features: RMS(g), RMS_Z(g), std_PWM(%), mean |I|(mA),
@@ -25,6 +33,8 @@ static inline int TM_SpeedIndex(unsigned ref) {
    Raw inputs before log/standardization. p must have room for 4 scores. */
 static inline uint8_t TM_Predict(unsigned ref, const float x[10], float p[4]) {
     int i,j,best=0,k=TM_SpeedIndex(ref);
+    const unsigned rem=(k>=0) ? ((ref-30u)%30u) : 0u;
+    const float t=(float)rem/30.0f;
     float v[3]={tm_W[8][0],tm_W[8][1],tm_W[8][2]},sum=0.0f;
     p[0]=p[1]=p[2]=p[3]=0.0f;
     float bin[2]={tm_SW[3][0],tm_SW[3][1]},m,a,b;
@@ -36,7 +46,14 @@ static inline uint8_t TM_Predict(unsigned ref, const float x[10], float p[4]) {
     for(i=0;i<8;i++) {
         float z;
         if (!isfinite(x[i]) || x[i]<0.0f) return TM_INVALID;
-        z=(logf(x[i]+TM_H755_LOG_EPS)-tm_mu[k][i])/tm_sigma[k][i];
+        if (rem) {
+            const float mu=(1.0f-t)*tm_mu[k][i]+t*tm_mu[k+1][i];
+            const float sd=(1.0f-t)*tm_sigma[k][i]+t*tm_sigma[k+1][i];
+            if (!(sd>0.0f)) return TM_INVALID;
+            z=(logf(x[i]+TM_H755_LOG_EPS)-mu)/sd;
+        } else {
+            z=(logf(x[i]+TM_H755_LOG_EPS)-tm_mu[k][i])/tm_sigma[k][i];
+        }
         if (!isfinite(z)) return TM_INVALID;
         for(j=0;j<3;j++) v[j]+=z*tm_W[i][j];
     }
@@ -47,7 +64,15 @@ static inline uint8_t TM_Predict(unsigned ref, const float x[10], float p[4]) {
     for(j=0;j<3;j++) {p[j]=expf(v[j]-v[best]);sum+=p[j];}
     for(i=0;i<3;i++){
         float raw=(i==0)?logf(x[3]+TM_H755_LOG_EPS):x[7+i];
-        float z=(raw-tm_smu[k][i])/tm_ssigma[k][i];
+        float z;
+        if (rem) {
+            const float mu=(1.0f-t)*tm_smu[k][i]+t*tm_smu[k+1][i];
+            const float sd=(1.0f-t)*tm_ssigma[k][i]+t*tm_ssigma[k+1][i];
+            if (!(sd>0.0f)) return TM_INVALID;
+            z=(raw-mu)/sd;
+        } else {
+            z=(raw-tm_smu[k][i])/tm_ssigma[k][i];
+        }
         for(j=0;j<2;j++) bin[j]+=z*tm_SW[i][j];
     }
     if(!isfinite(bin[0]) || !isfinite(bin[1])){
@@ -98,7 +123,40 @@ static inline void TM_Add(TM_Window *w, uint32_t ms, unsigned ref,
         w->product[1][i]+=d*(pwm-w->mean[3]);
     }
 }
-static inline uint8_t TM_End(const TM_Window *w, float p[4]) {
+/* Keil Watch. One bucket per scored window. Percentages and measurements
+   belong to the last scored window, not to the average of the run. */
+typedef struct {
+    uint32_t so_cua_so, normal, load, imbalance, stall, chua_ro;
+    uint32_t set_cuoi, nhieu_moc;
+    float normal_pct, load_pct, imbalance_pct, stall_pct;
+    uint32_t nv, ni;
+    float rms_g, rms_z_g, pwm_std, dong_ma;
+    float rpm_1x, pwm_1x, rpm_2x, pwm_2x, rpm_tb, pwm_tb;
+} TM4_Trial;
+
+static volatile TM4_Trial v4_45, v4_75, v4_luot;
+static volatile uint32_t v4_check;
+
+static inline void TM4_Store(volatile TM4_Trial *d, const TM_Window *w,
+                            const float x[10], const float p[4], uint8_t label)
+{
+    if (label>=4u) return;
+    if (d->so_cua_so && d->set_cuoi!=w->ref) d->nhieu_moc=1u;
+    d->set_cuoi=w->ref;
+    if (100.0f*p[label]<60.0f) ++d->chua_ro;
+    else if (label==TM_NORMAL) ++d->normal;
+    else if (label==TM_LOAD) ++d->load;
+    else if (label==TM_IMBALANCE) ++d->imbalance;
+    else ++d->stall;
+    d->normal_pct=100.0f*p[0]; d->load_pct=100.0f*p[1];
+    d->imbalance_pct=100.0f*p[2]; d->stall_pct=100.0f*p[3];
+    d->nv=w->n; d->ni=w->ni;
+    d->rms_g=x[0]; d->rms_z_g=x[1]; d->pwm_std=x[2]; d->dong_ma=x[3];
+    d->rpm_1x=x[4]; d->pwm_1x=x[5]; d->rpm_2x=x[6]; d->pwm_2x=x[7];
+    d->rpm_tb=w->mean[4]; d->pwm_tb=x[9];
+    ++d->so_cua_so;
+}
+static inline uint8_t TM4_EndCore(const TM_Window *w, float p[4], unsigned manual) {
     float x[10],inv;
     int i,h;
     p[0]=p[1]=p[2]=p[3]=0.0f;
@@ -114,7 +172,20 @@ static inline uint8_t TM_End(const TM_Window *w, float p[4]) {
     }
     x[8]=w->mean[4]/(float)w->ref;
     x[9]=w->mean[3];
+    if (manual) {
+        const uint8_t label=TM_Predict(w->ref,x,p);
+        TM4_Store(&v4_luot,w,x,p,label);
+        if (w->ref==45u || w->ref==75u)
+            TM4_Store(w->ref==45u ? &v4_45 : &v4_75,w,x,p,label);
+        return label;
+    }
     return TM_Predict(w->ref,x,p);
+}
+static inline uint8_t TM_End(const TM_Window *w, float p[4]) {
+    return TM4_EndCore(w,p,0u);
+}
+static inline uint8_t TM4_ManualEnd(const TM_Window *w, float p[4]) {
+    return TM4_EndCore(w,p,1u);
 }
 /* Only pass 10 valid windows in order. Default argmax breaks ties like MATLAB. */
 static inline uint8_t TM_RunLabel(const float probs[10][4],float mean_p[4]) {
@@ -145,9 +216,27 @@ static inline unsigned TM_SelfTest(void) {
         {5.965226736e-03f, 3.443076824e-03f, 0.000000000e+00f, 2.087000000e+02f, 4.530462466e-02f, 0.000000000e+00f, 4.642382687e-02f, 0.000000000e+00f, 3.609701072e-04f, 4.000000000e+01f},
     };
     float p[4];
-    return TM_Predict(30u,inputs[0],p)==TM_NORMAL &&
+    /* Two arithmetic test vectors. These are not field observations. */
+    static const float x45[10]={.040f,.010f,.26f,10.f,.20f,.05f,.14f,.022f,1.f,19.2f};
+    static const float x75[10]={.070f,.020f,.26f,16.f,.42f,.07f,.35f,.040f,1.f,30.2f};
+    v4_check = 0u;
+    if (TM_Predict(45u,x45,p)!=TM_NORMAL ||
+        !(fabsf(p[0]-.47887401f)<.0002f) ||
+        !(fabsf(p[3]-.00784145f)<.0002f)) return 0u;
+    if (TM_Predict(75u,x75,p)!=TM_LOAD ||
+        !(fabsf(p[1]-.91878789f)<.0002f) ||
+        !(fabsf(p[3]-.00940901f)<.0002f)) return 0u;
+    if (TM_Predict(52u,x45,p)!=TM_NORMAL ||
+        !(fabsf(p[0]-.83393532f)<.0002f) ||
+        !(fabsf(p[3]-.00416444f)<.0002f)) return 0u;
+    if (TM_Predict(83u,x75,p)!=TM_LOAD ||
+        !(fabsf(p[1]-.85301845f)<.0002f) ||
+        !(fabsf(p[3]-.00222672f)<.0002f)) return 0u;
+    if (TM_SpeedIndex(29u)>=0 || TM_SpeedIndex(91u)>=0) return 0u;
+    v4_check = TM_Predict(30u,inputs[0],p)==TM_NORMAL &&
            TM_Predict(60u,inputs[1],p)==TM_LOAD &&
            TM_Predict(90u,inputs[2],p)==TM_IMBALANCE &&
            TM_Predict(90u,inputs[3],p)==TM_STALL;
+    return (unsigned)v4_check;
 }
 #endif

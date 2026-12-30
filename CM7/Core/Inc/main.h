@@ -59,6 +59,26 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+#define POT_SPEED_Pin GPIO_PIN_3
+#define POT_SPEED_GPIO_Port GPIOA
+#define RGB_R_Pin GPIO_PIN_8
+#define RGB_R_GPIO_Port GPIOE
+#define RGB_G_Pin GPIO_PIN_10
+#define RGB_G_GPIO_Port GPIOE
+#define RGB_B_Pin GPIO_PIN_12
+#define RGB_B_GPIO_Port GPIOE
+#define DS_AMBIENT_Pin GPIO_PIN_13
+#define DS_AMBIENT_GPIO_Port GPIOE
+#define DS18B20_DQ_Pin GPIO_PIN_14
+#define DS18B20_DQ_GPIO_Port GPIOE
+#define BTN_RESET_Pin GPIO_PIN_5
+#define BTN_RESET_GPIO_Port GPIOD
+#define BTN_STOP_Pin GPIO_PIN_6
+#define BTN_STOP_GPIO_Port GPIOD
+#define BTN_START_Pin GPIO_PIN_7
+#define BTN_START_GPIO_Port GPIOD
+#define BUZZER_Pin GPIO_PIN_14
+#define BUZZER_GPIO_Port GPIOG
 
 /* USER CODE BEGIN Private defines */
 
